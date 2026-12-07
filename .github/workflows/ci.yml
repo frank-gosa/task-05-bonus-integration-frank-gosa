@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.9.7"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - run: uv sync --frozen
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      # mypy для каждого сервиса — отдельным вызовом в его собственном
+      # окружении (свой pyproject.toml/uv.lock). Одним общим вызовом
+      # нельзя: оба сервиса используют пакет с именем app, mypy падает
+      # с "Duplicate module named app"; вдобавок в корневом окружении
+      # нет ни fastapi, ни sqlalchemy — там стоят только dev-инструменты.
+      - name: mypy (students-api)
+        run: |
+          if [ -d students-api/app ]; then
+            cd students-api && uv sync --frozen && uv run mypy app
+          else
+            echo "students-api ещё не скопирован — пропускаю mypy."
+          fi
+
+      - name: mypy (auth-service)
+        run: |
+          if [ -d auth-service/app ]; then
+            cd auth-service && uv sync --frozen && uv run mypy app
+          else
+            echo "auth-service ещё не скопирован — пропускаю mypy."
+          fi
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Обязательный сценарий тянется из шаблона по тегу, а не берётся
+      # из вашей копии — правка своей копии не даёт эффекта. Остальные
+      # эндпоинты Students API проверяют ваши тесты из tests/.
+      - name: checkout reference contract tests
+        uses: actions/checkout@v7
+        with:
+          repository: polytech-software-engineering-2026/task-05-bonus-integration
+          ref: reference-v1
+          path: .reference-template
+
+      - name: sync reference contract tests
+        run: |
+          rm -rf contract_tests
+          mv .reference-template/contract_tests contract_tests
+          rm -rf .reference-template
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - run: uv sync --frozen
+
+      - name: prepare .env
+        run: test -f .env || cp .env.example .env
+
+      - name: check docker-compose.yml exists
+        run: |
+          if [ ! -f docker-compose.yml ]; then
+            echo "docker-compose.yml в корне ещё не создан — задание не начато." >&2
+            exit 1
+          fi
+
+      - name: docker compose up
+        run: docker compose up -d --build
+
+      - name: wait for /health (students-api)
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8001/health >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          echo "students-api не поднялся за отведённое время" >&2
+          docker compose logs
+          exit 1
+
+      - name: wait for /health (auth-service)
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8002/health >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          echo "auth-service не поднялся за отведённое время" >&2
+          docker compose logs
+          exit 1
+
+      - name: run mandatory scenario
+        env:
+          STUDENTS_API_URL: http://localhost:8001
+          AUTH_SERVICE_URL: http://localhost:8002
+        run: uv run pytest contract_tests -v
+
+      - name: run your tests (остальной контракт)
+        env:
+          STUDENTS_API_URL: http://localhost:8001
+          AUTH_SERVICE_URL: http://localhost:8002
+        run: |
+          set +e
+          uv run pytest tests -v
+          code=$?
+          set -e
+          if [ "$code" -eq 5 ]; then
+            echo "Своих тестов пока нет — это нормально, если задание ещё не начато."
+            exit 0
+          fi
+          exit "$code"
+
+      - name: docker compose logs
+        if: always()
+        run: test -f docker-compose.yml && docker compose logs || true
+
+      - name: docker compose down
+        if: always()
+        run: test -f docker-compose.yml && docker compose down -v || true
